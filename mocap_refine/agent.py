@@ -56,19 +56,26 @@ def new_session(project_dir, name='MoCap Refine'):
     return session
 
 
-def build_request(report, table, prompt, quality=DEFAULT_QUALITY):
-    """Compact message: report (trimmed by quality), current table, and the user's prompt."""
+FRAMES_BY_QUALITY = {'save': 0, 'balanced': 6, 'best': 12}
+
+
+def build_request(report, table, prompt, quality=DEFAULT_QUALITY, frames=None):
+    """Compact message: report (trimmed by quality), table, prompt, and optional frame files."""
     mode = QUALITY_MODES[quality]
     trimmed = dict(report)
     trimmed['worst'] = report.get('worst', [])[:mode['worst']]
     if not mode['detail']:
         trimmed.pop('groups', None)
-    return json.dumps({
+    msg = {
         'instruction': prompt,
         'quality': quality,
         'report': trimmed,
         'current_table': table,
-    }, separators=(',', ':'))
+    }
+    if frames:
+        # Read these image files (video frames of the clip) before judging the motion.
+        msg['view_frames'] = list(frames)
+    return json.dumps(msg, separators=(',', ':'))
 
 
 def parse_reply(text):
@@ -82,16 +89,17 @@ def parse_reply(text):
     return P.validate_table(table)
 
 
-def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None):
+def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None, frames=None):
     """Send one message to the session. Returns the validated proposal table.
 
+    frames: optional image paths (video frames). Their folder is granted to Read.
     runner(args, stdin_text) -> stdout text. Defaults to the real Claude Code CLI.
     """
     session = load_session(project_dir)
     fresh = session is None
     if fresh:
         session = new_session(project_dir)
-    payload = build_request(report, table, prompt, quality)
+    payload = build_request(report, table, prompt, quality, frames=frames)
     # A brand-new session must be created with --session-id; resuming an id that was
     # never created fails. Later messages resume it.
     if fresh:
@@ -101,6 +109,9 @@ def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None
     args += ['--output-format', 'json',
              '--append-system-prompt', SYSTEM_NOTE,
              '--allowedTools', 'Read']
+    if frames:
+        # Grant read access only to the folder holding the frames, nothing else.
+        args += ['--add-dir', os.path.dirname(frames[0])]
     run = runner or _run_cli
     raw = run(args, payload)
     envelope = json.loads(raw)

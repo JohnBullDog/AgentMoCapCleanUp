@@ -26,7 +26,18 @@ results['registered'] = hasattr(bpy.ops.mocap_refine, 'clean')
 bpy.ops.import_scene.fbx(filepath=src)
 arm = next(o for o in bpy.context.scene.objects if o.type == 'ARMATURE')
 bpy.context.view_layer.objects.active = arm
-bpy.context.scene.mocap_refine_table = json.dumps({'groups': {'fingers': {'min_cutoff': 0.3}}})
+# Settings are set through the same controls a user sees, not through JSON.
+scn = bpy.context.scene
+scn.mocap_groups.fingers.enabled = True
+scn.mocap_groups.fingers.min_cutoff = 0.3
+ov = scn.mocap_overrides.add()
+ov.bone = 'LeftHand'
+ov.weight = 0.5
+from mocap_refine.blender import addon as UI  # noqa: E402
+built = UI.table_from_ui(scn)
+results['table_groups'] = sorted(built['groups'])
+results['table_bones'] = sorted(built['bones'])
+results['override_weight'] = built['bones']['LeftHand']['weight']
 
 r = bpy.ops.mocap_refine.clean()
 results['clean_result'] = sorted(r)
@@ -79,6 +90,17 @@ if os.path.exists(out_fbx):
     results['reimport_bones'] = len(arm2.data.bones) if arm2 else 0
     act = arm2.animation_data.action if arm2 and arm2.animation_data else None
     results['reimport_action_range'] = list(act.frame_range) if act else None
+
+# Agent proposal round-trip: a proposal written into the controls reads back identically.
+proposal = {'defaults': {}, 'groups': {'legs': {'min_cutoff': 0.5, 'beta': 3.0}},
+            'bones': {'Hips': {'weight': 0.25}}}
+from mocap_refine.core import params as P  # noqa: E402
+scn = bpy.context.scene  # the export round-trip replaced the scene, so take the current one
+UI.apply_table_to_ui(scn, P.validate_table(proposal))
+back = UI.table_from_ui(scn)
+results['proposal_roundtrip'] = bool(back['groups'].get('legs', {}).get('beta') == 3.0
+                                     and back['bones'].get('Hips', {}).get('weight') == 0.25
+                                     and 'fingers' not in back['groups'])
 
 mocap_refine.unregister()
 results['unregistered'] = not hasattr(bpy.types.Scene, 'mocap_refine_table')
