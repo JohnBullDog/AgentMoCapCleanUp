@@ -40,6 +40,12 @@ results['table_bones'] = sorted(built['bones'])
 results['override_weight'] = built['bones']['LeftHand']['weight']
 
 r = bpy.ops.mocap_refine.clean()
+# Clean runs in a background thread; wait for it and run the main-thread finish step,
+# which is what Blender's timer does in the running app.
+import time as _t
+while UI._busy():
+    _t.sleep(0.05)
+UI._poll_bg()
 results['clean_result'] = sorted(r)
 results['actions_after_clean'] = [a.name for a in bpy.data.actions]
 results['active_action'] = arm.animation_data.action.name
@@ -93,14 +99,20 @@ if os.path.exists(out_fbx):
 
 # Agent proposal round-trip: a proposal written into the controls reads back identically.
 proposal = {'defaults': {}, 'groups': {'legs': {'min_cutoff': 0.5, 'beta': 3.0}},
-            'bones': {'Hips': {'weight': 0.25}}}
+            'bones': {'Hips': {'weight': 0.25}},
+            'membership': {'Spine1': 'legs'},
+            'segments': [{'target': 'group:legs', 'start': 10, 'end': 40,
+                          'params': {'min_cutoff': 4.0}}]}
 from mocap_refine.core import params as P  # noqa: E402
 scn = bpy.context.scene  # the export round-trip replaced the scene, so take the current one
 UI.apply_table_to_ui(scn, P.validate_table(proposal))
 back = UI.table_from_ui(scn)
 results['proposal_roundtrip'] = bool(back['groups'].get('legs', {}).get('beta') == 3.0
                                      and back['bones'].get('Hips', {}).get('weight') == 0.25
-                                     and 'fingers' not in back['groups'])
+                                     and 'fingers' not in back['groups']
+                                     and back['membership'] == {'Spine1': 'legs'}
+                                     and back['segments'][0]['start'] == 10
+                                     and back['segments'][0]['params']['min_cutoff'] == 4.0)
 
 mocap_refine.unregister()
 results['unregistered'] = not hasattr(bpy.types.Scene, 'mocap_refine_table')

@@ -23,11 +23,17 @@ QUALITY_MODES = {
 DEFAULT_QUALITY = 'best'
 
 SYSTEM_NOTE = (
-    'You tune per-bone motion cleanup settings for an RGB MoCap clip. '
-    'Reply with one JSON object only, shaped {"table": {"defaults": {}, "groups": {}, "bones": {}}}, '
-    'using only these keys: ' + ', '.join(P.RANGES) + '. Keys outside those are rejected. '
-    'Raise min_cutoff to keep motion, lower it to smooth more. Use weight to limit how much '
-    'a bone is changed. Do not invent bone names; use names from the report.'
+    'You tune per-bone, per-frame motion cleanup for an RGB MoCap clip. '
+    'Reply with one JSON object only, shaped {"table": {"defaults": {}, "groups": {}, '
+    '"bones": {}, "membership": {}, "segments": []}}. Parameter keys: ' + ', '.join(P.RANGES) + '. '
+    'Keys outside those are rejected. Sections: '
+    'membership sorts bones into groups (' + ', '.join(P.GROUP_NAMES) + '), overriding the name rule; '
+    'groups and bones set values for all bones in a group or for one bone; '
+    'segments set values for an absolute frame range, target = a bone name, "group:<name>", or "all". '
+    'Later segments override earlier ones. Use segments for per-frame changes, for example less '
+    'smoothing on a fast reach and more on a still hold. Raise min_cutoff to keep motion, lower it '
+    'to smooth more. Use weight to limit how much a bone is changed. '
+    'Do not invent bone names; use names from the report.'
 )
 
 
@@ -56,11 +62,12 @@ def new_session(project_dir, name='MoCap Refine'):
     return session
 
 
-FRAMES_BY_QUALITY = {'save': 0, 'balanced': 6, 'best': 12}
+def build_request(report, table, prompt, quality=DEFAULT_QUALITY, video=None):
+    """Compact message: report (trimmed by quality), table, prompt, and optional video.
 
-
-def build_request(report, table, prompt, quality=DEFAULT_QUALITY, frames=None):
-    """Compact message: report (trimmed by quality), table, prompt, and optional frame files."""
+    video: dict with path, first_frame, fps, trim_start_seconds, frame_range (animation frames).
+    The agent samples the sections it needs from the full file; nothing is pre-extracted.
+    """
     mode = QUALITY_MODES[quality]
     trimmed = dict(report)
     trimmed['worst'] = report.get('worst', [])[:mode['worst']]
@@ -72,9 +79,16 @@ def build_request(report, table, prompt, quality=DEFAULT_QUALITY, frames=None):
         'report': trimmed,
         'current_table': table,
     }
-    if frames:
-        # Read these image files (video frames of the clip) before judging the motion.
-        msg['view_frames'] = list(frames)
+    if video:
+        msg['video'] = {
+            'path': video['path'],
+            'note': ('Full clip. Sample only the sections you need. Map animation frame F to '
+                     'video time as trim_start_seconds + (F - first_frame) / fps.'),
+            'first_frame': video['first_frame'],
+            'fps': video['fps'],
+            'trim_start_seconds': video['trim_start_seconds'],
+            'frame_range': video['frame_range'],
+        }
     return json.dumps(msg, separators=(',', ':'))
 
 
@@ -89,17 +103,17 @@ def parse_reply(text):
     return P.validate_table(table)
 
 
-def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None, frames=None):
+def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None, video=None):
     """Send one message to the session. Returns the validated proposal table.
 
-    frames: optional image paths (video frames). Their folder is granted to Read.
+    video: optional dict (see build_request). Its folder is granted to Read, nothing else.
     runner(args, stdin_text) -> stdout text. Defaults to the real Claude Code CLI.
     """
     session = load_session(project_dir)
     fresh = session is None
     if fresh:
         session = new_session(project_dir)
-    payload = build_request(report, table, prompt, quality, frames=frames)
+    payload = build_request(report, table, prompt, quality, video=video)
     # A brand-new session must be created with --session-id; resuming an id that was
     # never created fails. Later messages resume it.
     if fresh:
@@ -109,9 +123,9 @@ def ask(project_dir, report, table, prompt, quality=DEFAULT_QUALITY, runner=None
     args += ['--output-format', 'json',
              '--append-system-prompt', SYSTEM_NOTE,
              '--allowedTools', 'Read']
-    if frames:
-        # Grant read access only to the folder holding the frames, nothing else.
-        args += ['--add-dir', os.path.dirname(frames[0])]
+    if video:
+        # Grant read access only to the folder holding the video, nothing else.
+        args += ['--add-dir', os.path.dirname(video['path'])]
     run = runner or _run_cli
     raw = run(args, payload)
     envelope = json.loads(raw)

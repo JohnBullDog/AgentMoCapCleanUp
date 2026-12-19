@@ -18,6 +18,11 @@ def quat_continuity(quats):
     return q
 
 
+def _per_frame(value, n):
+    """A scalar or a per-frame array, as a float array of length n."""
+    return np.broadcast_to(np.asarray(value, dtype=float), (n,))
+
+
 def despike(values, window=5, threshold=3.0):
     """Replace isolated outliers with the local median.
 
@@ -27,6 +32,7 @@ def despike(values, window=5, threshold=3.0):
     """
     x = np.asarray(values, dtype=float).copy()
     n = len(x)
+    thr = _per_frame(threshold, n)
     half = window // 2
     out = x.copy()
     for i in range(n):
@@ -37,7 +43,7 @@ def despike(values, window=5, threshold=3.0):
         # A flat window has zero MAD, so floor the scale at a small fraction of the
         # whole signal's range. Otherwise any spike in a flat section is never flagged.
         scale = max(mad, 0.02 * np.ptp(x), 1e-12)
-        if abs(x[i] - med) > threshold * scale:
+        if abs(x[i] - med) > thr[i] * scale:
             out[i] = med
     return out
 
@@ -62,6 +68,8 @@ def one_euro(values, rate, min_cutoff=0.8, beta=2.0, d_cutoff=1.0):
     one_d = x.ndim == 1
     if one_d:
         x = x[:, None]
+    mc = _per_frame(min_cutoff, len(x))  # per-frame settings, or scalars broadcast
+    bt = _per_frame(beta, len(x))
     out = np.empty_like(x)
     out[0] = x[0]
     dx_hat = np.zeros(x.shape[1])
@@ -69,7 +77,7 @@ def one_euro(values, rate, min_cutoff=0.8, beta=2.0, d_cutoff=1.0):
         dx = (x[i] - out[i - 1]) * rate
         a_d = _alpha(d_cutoff, rate)
         dx_hat = a_d * dx + (1 - a_d) * dx_hat
-        cutoff = min_cutoff + beta * np.abs(dx_hat)
+        cutoff = mc[i] + bt[i] * np.abs(dx_hat)
         a = _alpha(cutoff, rate)
         out[i] = a * x[i] + (1 - a) * out[i - 1]
     return out[:, 0] if one_d else out
@@ -84,8 +92,11 @@ def one_euro_zero_phase(values, rate, **kwargs):
     cancels the delay while keeping the smoothing.
     """
     x = np.asarray(values, dtype=float)
+    n = len(x)
+    # Per-frame arrays must run backwards with the signal in the backward pass.
+    back = {k: (np.asarray(v, dtype=float)[::-1] if np.ndim(v) else v) for k, v in kwargs.items()}
     fwd = one_euro(x, rate, **kwargs)
-    bwd = one_euro(x[::-1], rate, **kwargs)[::-1]
+    bwd = one_euro(x[::-1], rate, **back)[::-1]
     return 0.5 * (fwd + bwd)
 
 

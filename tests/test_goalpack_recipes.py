@@ -65,8 +65,11 @@ class RecipeTests(unittest.TestCase):
                 R.load_recipe(path)
 
 
-class AgentFrameTests(unittest.TestCase):
-    def test_frames_are_listed_and_their_folder_is_granted_read(self):
+class AgentVideoTests(unittest.TestCase):
+    VIDEO = {'path': 'C:/clips/IMG_1136_Trim.mp4', 'first_frame': 1, 'frame_range': [1, 319],
+             'fps': 30.0, 'trim_start_seconds': 5.0}
+
+    def _ask(self, video):
         from mocap_refine import agent
         calls = {}
 
@@ -76,27 +79,24 @@ class AgentFrameTests(unittest.TestCase):
             return json.dumps({'result': json.dumps({'table': {}})})
 
         with tempfile.TemporaryDirectory() as d:
-            frames = [os.path.join(d, 'frame_00001.jpg'), os.path.join(d, 'frame_00060.jpg')]
-            agent.ask(d, {'worst': []}, {}, 'check the reach', runner=fake, frames=frames)
-            self.assertIn('view_frames', json.loads(calls['stdin']))
-            self.assertIn('--add-dir', calls['args'])
-            self.assertEqual(calls['args'][calls['args'].index('--add-dir') + 1], d)
+            agent.ask(d, {'worst': []}, {}, 'check the reach', runner=fake, video=video)
+        return calls
 
-    def test_no_frames_means_no_extra_access(self):
-        from mocap_refine import agent
-        calls = {}
+    def test_video_path_and_timing_are_sent_not_frames(self):
+        calls = self._ask(self.VIDEO)
+        msg = json.loads(calls['stdin'])
+        self.assertEqual(msg['video']['path'], self.VIDEO['path'])
+        self.assertEqual(msg['video']['trim_start_seconds'], 5.0)
+        self.assertNotIn('view_frames', msg)
 
-        def fake(args, stdin_text):
-            calls['args'] = args
-            return json.dumps({'result': json.dumps({'table': {}})})
+    def test_video_folder_is_the_only_extra_read_access(self):
+        calls = self._ask(self.VIDEO)
+        self.assertEqual(calls['args'][calls['args'].index('--add-dir') + 1], 'C:/clips')
 
-        with tempfile.TemporaryDirectory() as d:
-            agent.ask(d, {'worst': []}, {}, 'hello', runner=fake)
-            self.assertNotIn('--add-dir', calls['args'])
-
-    def test_save_quality_sends_no_frames_by_default(self):
-        from mocap_refine import agent
-        self.assertEqual(agent.FRAMES_BY_QUALITY['save'], 0)
+    def test_no_video_means_no_extra_access(self):
+        calls = self._ask(None)
+        self.assertNotIn('--add-dir', calls['args'])
+        self.assertNotIn('video', json.loads(calls['stdin']))
 
 
 if __name__ == '__main__':

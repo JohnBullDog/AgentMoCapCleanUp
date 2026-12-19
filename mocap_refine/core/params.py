@@ -1,10 +1,18 @@
-"""Per-bone cleanup parameters: group defaults, per-bone overrides, validation.
+"""Per-bone, per-frame cleanup parameters: groups, bone overrides, frame segments, validation.
 
-Resolution order for one bone: explicit bone entry > its group > global defaults.
-The agent and the GUI both write this same table; it is validated before use.
+Table sections (all optional):
+  defaults   {param: value}                    applies to every bone
+  groups     {group: {param: value}}           applies to bones in that group
+  membership {bone: group}                     moves a bone into a group (overrides the name rule)
+  bones      {bone: {param: value}}            applies to one bone, beats its group
+  segments   [{target, start, end, params}]    per-frame control, applied in order (later wins)
+
+target is a bone name, 'group:<name>', or 'all'. start/end are absolute animation frame
+numbers, inclusive. Resolution order for one bone at one frame:
+  defaults -> group -> bone -> segments (in list order).
 """
 
-import copy
+import numpy as np
 
 DEFAULTS = {
     'min_cutoff': 0.8,      # One Euro: smoothing strength at slow speed (lower = smoother)
@@ -22,8 +30,11 @@ RANGES = {
     'exaggerate': (0.0, 3.0),
 }
 
-# Bone-name rules. First match wins. Names follow the GEM-X / SOMA Native77 export;
-# unknown names fall into 'other' and use the global defaults.
+GROUP_NAMES = ('root', 'spine', 'arms', 'fingers', 'legs', 'other')
+SECTIONS = {'defaults', 'groups', 'bones', 'membership', 'segments'}
+
+# Bone-name rules. First match wins. Names follow the GEM-X / SOMA Native77 export.
+# The agent may override any bone's group through 'membership'.
 GROUP_RULES = [
     ('root', ('Hips',)),
     ('fingers', ('Thumb', 'Index', 'Middle', 'Ring', 'Pinky')),
@@ -53,23 +64,92 @@ def clamp_params(p):
     return out
 
 
+def _check_target(target):
+    if not isinstance(target, str) or not target:
+        raise ValueError('segment target must be a bone name, group:<name>, or all')
+    if target == 'all':
+        return
+    if target.startswith('group:'):
+        if target[len('group:'):] not in GROUP_NAMES:
+            raise ValueError(f'unknown group in segment target: {target}')
+
+
 def validate_table(table):
-    """table = {'defaults': {...}, 'groups': {group: {...}}, 'bones': {bone: {...}}}"""
-    checked = {'defaults': {}, 'groups': {}, 'bones': {}}
-    checked['defaults'] = clamp_params({**DEFAULTS, **table.get('defaults', {})})
+    """Return a checked copy. Raises ValueError on anything out of range or unknown."""
+    unknown = set(table) - SECTIONS
+    if unknown:
+        raise ValueError(f'unknown table sections: {sorted(unknown)}')
+    checked = {
+        'defaults': clamp_params({**DEFAULTS, **table.get('defaults', {})}),
+        'groups': {},
+        'bones': {},
+        'membership': {},
+        'segments': [],
+    }
     for g, p in table.get('groups', {}).items():
+        if g not in GROUP_NAMES:
+            raise ValueError(f'unknown group: {g}')
         checked['groups'][g] = clamp_params(p)
     for b, p in table.get('bones', {}).items():
         checked['bones'][b] = clamp_params(p)
-    unknown = set(table) - {'defaults', 'groups', 'bones'}
-    if unknown:
-        raise ValueError(f'unknown table sections: {sorted(unknown)}')
+    for b, g in table.get('membership', {}).items():
+        if g not in GROUP_NAMES:
+            raise ValueError(f'membership of {b}: unknown group {g}')
+        checked['membership'][b] = g
+    for seg in table.get('segments', []):
+        _check_target(seg.get('target'))
+        start, end = int(seg['start']), int(seg['end'])
+        if end < start:
+            raise ValueError(f'segment {seg.get("target")}: end {end} before start {start}')
+        params = clamp_params(seg.get('params', {}))
+        if not params:
+            raise ValueError(f'segment {seg.get("target")} has no parameters')
+        checked['segments'].append({'target': seg['target'], 'start': start, 'end': end,
+                                    'params': params})
     return checked
 
 
-def resolve(bone, table):
-    """Effective parameters for one bone."""
-    params = copy.deepcopy(table.get('defaults', DEFAULTS))
-    params.update(table.get('groups', {}).get(group_of(bone), {}))
+def _group(bone, table):
+    return table.get('membership', {}).get(bone, group_of(bone))
+
+
+def _layers(bone, table):
+    """Scalar layers for one bone: defaults, its group, then the bone itself."""
+    params = dict(table.get('defaults', DEFAULTS))
+    params.update(table.get('groups', {}).get(_group(bone, table), {}))
     params.update(table.get('bones', {}).get(bone, {}))
     return params
+
+
+def resolve(bone, table):
+    """Scalar parameters for one bone (no frame segments). Kept for simple callers."""
+    return _layers(bone, table)
+
+
+def _segment_matches(seg, bone, table):
+    t = seg['target']
+    if t == 'all':
+        return True
+    if t.startswith('group:'):
+        return _group(bone, table) == t[len('group:'):]
+    return t == bone
+
+
+def resolve_frames(bone, table, first_frame, n_frames):
+    """Per-frame parameter arrays for one bone.
+
+    Returns {param: np.ndarray(n_frames)}. Frame index i is absolute frame first_frame + i.
+    Segments apply in list order, so a later segment overrides an earlier one on overlap.
+    """
+    base = _layers(bone, table)
+    out = {k: np.full(n_frames, float(v)) for k, v in base.items()}
+    for k in RANGES:
+        out.setdefault(k, np.full(n_frames, float(DEFAULTS[k])))
+    frames = np.arange(first_frame, first_frame + n_frames)
+    for seg in table.get('segments', []):
+        if not _segment_matches(seg, bone, table):
+            continue
+        hit = (frames >= seg['start']) & (frames <= seg['end'])
+        for k, v in seg['params'].items():
+            out[k][hit] = v
+    return out

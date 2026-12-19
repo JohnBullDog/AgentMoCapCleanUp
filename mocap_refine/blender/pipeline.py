@@ -30,11 +30,10 @@ def unchanged(act, snap):
     return all(np.array_equal(now[k], v) for k, v in snap.items() if k in now)
 
 
-def clean_action(arm, table, fps, suffix='clean'):
-    """Copy the armature's active action, clean each bone with its resolved parameters.
+def prepare_clean(arm, table, fps, suffix='clean'):
+    """Main thread: copy the active action and read every curve the cleanup needs.
 
-    table: validated table from params.validate_table (or {} for defaults).
-    Returns (clean_action, summary dict).
+    Touches bpy, so it must run on Blender's main thread. Returns a job for compute_clean.
     """
     raw = arm.animation_data.action
     snap = snapshot_action(raw)
@@ -42,37 +41,59 @@ def clean_action(arm, table, fps, suffix='clean'):
     clean.name = raw.name.split('|')[0] + '|' + suffix
     arm.animation_data.action = clean
 
-    raw_ch, clean_ch = {}, {}
-    per_bone_params = {}
-    pairs = []  # kept so the original/corrected slider can blend without re-cleaning
+    tasks, per_bone_params = [], {}
     for bone, kinds in A.group_by_bone(A.fcurves_of(clean)).items():
-        p = P.resolve(bone, table)
-        per_bone_params[bone] = p
         rot = kinds.get('rotation_quaternion', {})
+        loc = kinds.get('location', {})
+        any_fc = rot.get(0) or loc.get(0)
+        if any_fc is None:
+            continue
+        frames_of_bone, _ = A.read_values(any_fc)
+        p = P.resolve_frames(bone, table, int(frames_of_bone[0]), len(frames_of_bone))
+        per_bone_params[bone] = {k: (float(v[0]), float(v[-1])) for k, v in p.items()}
         if len(rot) == 4:
             Q = np.stack([A.read_values(rot[i])[1] for i in range(4)], axis=1)
-            Qc = cleanup.clean_rotation(Q, fps, p)
-            for i in range(4):
-                A.write_values(rot[i], Qc[:, i])
-            raw_ch[f'{bone}.quat'], clean_ch[f'{bone}.quat'] = Q, Qc
-            pairs.append({'fcs': [rot[i] for i in range(4)], 'raw': Q, 'clean': Qc, 'quat': True})
-        loc = kinds.get('location', {})
+            tasks.append({'bone': bone, 'kind': 'quat', 'fcs': [rot[i] for i in range(4)],
+                          'raw': Q, 'p': p})
         if len(loc) == 3 and bone == 'Hips':
             L = np.stack([A.read_values(loc[i])[1] for i in range(3)], axis=1)
-            Lc = cleanup.clean_location(L, fps, p)
-            for i in range(3):
-                A.write_values(loc[i], Lc[:, i])
-            raw_ch[f'{bone}.loc'], clean_ch[f'{bone}.loc'] = L, Lc
-            pairs.append({'fcs': [loc[i] for i in range(3)], 'raw': L, 'clean': Lc, 'quat': False})
+            tasks.append({'bone': bone, 'kind': 'loc', 'fcs': [loc[i] for i in range(3)],
+                          'raw': L, 'p': p})
+    return {'raw': raw, 'clean': clean, 'snap': snap, 'tasks': tasks, 'fps': fps,
+            'per_bone_params': per_bone_params, 'table': table}
+
+
+def compute_clean(job):
+    """Pure numpy: no bpy, so it is safe to run in a background thread."""
+    for t in job['tasks']:
+        if t['kind'] == 'quat':
+            t['clean'] = cleanup.clean_rotation(t['raw'], job['fps'], t['p'])
+        else:
+            t['clean'] = cleanup.clean_location(t['raw'], job['fps'], t['p'])
+    return job
+
+
+def finish_clean(job):
+    """Main thread: write the cleaned curves and build the summary."""
+    raw, clean, table, fps = job['raw'], job['clean'], job['table'], job['fps']
+    raw_ch, clean_ch, pairs = {}, {}, []
+    for t in job['tasks']:
+        key = f"{t['bone']}.{'quat' if t['kind'] == 'quat' else 'loc'}"
+        for i, fc in enumerate(t['fcs']):
+            A.write_values(fc, t['clean'][:, i])
+        raw_ch[key], clean_ch[key] = t['raw'], t['clean']
+        pairs.append({'fcs': t['fcs'], 'raw': t['raw'], 'clean': t['clean'],
+                      'quat': t['kind'] == 'quat'})
 
     lags = {k: analyze.best_lag(raw_ch[k], clean_ch[k]) for k in raw_ch}
     report_raw = analyze.build_report(raw_ch, fps, cleaned=clean_ch)
     report_clean = analyze.build_report(clean_ch, fps)
     diffs = np.concatenate([np.abs(clean_ch[k] - raw_ch[k]).ravel() for k in raw_ch])
+    per_bone_params = job['per_bone_params']
     summary = {
         'raw_action': raw.name,
         'clean_action': clean.name,
-        'raw_unchanged': unchanged(raw, snap),
+        'raw_unchanged': unchanged(raw, job['snap']),
         'channels': len(raw_ch),
         'lag_max_frames': max(lags.values()) if lags else 0,
         'deviation': {'mean': round(float(diffs.mean()), 6),
@@ -82,8 +103,15 @@ def clean_action(arm, table, fps, suffix='clean'):
         'report_after': report_clean,
         'bones_with_overrides': sorted(b for b in per_bone_params
                                        if b in table.get('bones', {})),
+        'segments': len(table.get('segments', [])),
     }
     return clean, summary, pairs
+
+
+def clean_action(arm, table, fps, suffix='clean'):
+    """Synchronous wrapper for the CLI and tests. The add-on uses the three steps above."""
+    job = prepare_clean(arm, table, fps, suffix)
+    return finish_clean(compute_clean(job))
 
 
 def apply_mix(pairs, mix):

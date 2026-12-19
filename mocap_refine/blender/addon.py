@@ -5,6 +5,7 @@ controls, call those functions, and report results.
 """
 
 import os
+import threading
 
 import bpy
 import numpy as np
@@ -73,6 +74,24 @@ class MOCAP_PG_override(PropertyGroup):
     }
 
 
+GROUP_ITEMS = [(g, GROUP_LABELS[g], '') for g in P.GROUP_NAMES]
+
+
+class MOCAP_PG_membership(PropertyGroup):
+    bone: StringProperty(name='Bone')
+    group: EnumProperty(name='Group', items=GROUP_ITEMS, default='other')
+
+
+class MOCAP_PG_segment(PropertyGroup):
+    __annotations__ = {
+        'target': StringProperty(name='Target',
+                                 description='A bone name, group:<name>, or all'),
+        'start': IntProperty(name='Start frame', default=1),
+        'end': IntProperty(name='End frame', default=1),
+        **_param_props(),
+    }
+
+
 def _on_mix_update(scene, context):
     """Live blend: re-write the corrected action between the original and the cleaned values."""
     pairs = _last.get('pairs')
@@ -97,7 +116,8 @@ def _params_of(item):
 
 def table_from_ui(scene):
     """Build the validated table the core understands, from the controls."""
-    table = {'defaults': _params_of(scene.mocap_defaults), 'groups': {}, 'bones': {}}
+    table = {'defaults': _params_of(scene.mocap_defaults), 'groups': {}, 'bones': {},
+             'membership': {}, 'segments': []}
     for name in GROUP_NAMES:
         g = getattr(scene.mocap_groups, name)
         if g.enabled:
@@ -105,6 +125,13 @@ def table_from_ui(scene):
     for o in scene.mocap_overrides:
         if o.bone:
             table['bones'][o.bone] = _params_of(o)
+    for m in scene.mocap_membership:
+        if m.bone:
+            table['membership'][m.bone] = m.group
+    for seg in scene.mocap_segments:
+        if seg.target:
+            table['segments'].append({'target': seg.target, 'start': int(seg.start),
+                                      'end': int(seg.end), 'params': _params_of(seg)})
     return P.validate_table(table)
 
 
@@ -125,6 +152,26 @@ def apply_table_to_ui(scene, table):
         item.bone = bone
         for k, v in vals.items():
             setattr(item, k, float(v))
+    scene.mocap_membership.clear()
+    for bone, group in table.get('membership', {}).items():
+        item = scene.mocap_membership.add()
+        item.bone, item.group = bone, group
+    scene.mocap_segments.clear()
+    for seg in table.get('segments', []):
+        item = scene.mocap_segments.add()
+        item.target, item.start, item.end = seg['target'], int(seg['start']), int(seg['end'])
+        # Fill only the values the segment does not set from what applies to its target
+        # (its bone or group), so a partial segment does not reset those to the defaults.
+        t = seg['target']
+        if t == 'all':
+            base = dict(table['defaults'])
+        elif t.startswith('group:'):
+            base = {**table['defaults'], **table.get('groups', {}).get(t[len('group:'):], {})}
+        else:
+            base = P.resolve(t, table)
+        full = {**base, **seg['params']}
+        for k in P.DEFAULTS:
+            setattr(item, k, float(full[k]))
 
 
 def describe_table(table):
@@ -137,6 +184,11 @@ def describe_table(table):
         lines.append(f'{GROUP_LABELS.get(g, g)}: ' + ', '.join(f'{k} {v:g}' for k, v in vals.items()))
     for b, vals in table.get('bones', {}).items():
         lines.append(f'Bone {b}: ' + ', '.join(f'{k} {v:g}' for k, v in vals.items()))
+    for b, g in table.get('membership', {}).items():
+        lines.append(f'Move {b} into {GROUP_LABELS.get(g, g)}')
+    for seg in table.get('segments', []):
+        lines.append(f"Frames {seg['start']}-{seg['end']} {seg['target']}: "
+                     + ', '.join(f'{k} {v:g}' for k, v in seg['params'].items()))
     return lines or ['No changes']
 
 
@@ -152,20 +204,32 @@ class MOCAP_OT_clean(Operator):
         if arm is None:
             self.report({'ERROR'}, 'Select an armature that has an action.')
             return {'CANCELLED'}
+        if _busy():
+            self.report({'WARNING'}, 'Still working on the last job.')
+            return {'CANCELLED'}
         try:
             table = table_from_ui(context.scene)
         except ValueError as exc:
             self.report({'ERROR'}, f'Settings rejected: {exc}')
             return {'CANCELLED'}
         fps = pipeline.fps_of(context.scene)
-        clean, summary, pairs = pipeline.clean_action(arm, table, fps)
-        _last.update(summary=summary, pairs=pairs, clean_name=clean.name)
-        context.scene.mocap_refine_mix = 1.0
-        if not summary['raw_unchanged']:
-            self.report({'ERROR'}, 'Raw action changed unexpectedly. Check the result.')
-            return {'CANCELLED'}
-        self.report({'INFO'}, f'Cleaned to {clean.name}; max lag {summary["lag_max_frames"]} frames.')
+        # Reading and writing curves stays on the main thread; only the numeric cleanup
+        # (the slow part, about 14 s on a 77-bone clip) runs in the background.
+        job = pipeline.prepare_clean(arm, table, fps)
+        context.scene.mocap_refine_status = 'Cleaning... Blender stays responsive.'
+        _run_bg('Clean', lambda: pipeline.compute_clean(job), _clean_done)
         return {'FINISHED'}
+
+
+def _clean_done(job, scene):
+    clean, summary, pairs = pipeline.finish_clean(job)
+    _last.update(summary=summary, pairs=pairs, clean_name=clean.name)
+    scene.mocap_refine_mix = 1.0
+    if not summary['raw_unchanged']:
+        scene.mocap_refine_status = 'Raw action changed unexpectedly. Check the result.'
+    else:
+        scene.mocap_refine_status = (f"Cleaned to {clean.name}; max lag "
+                                     f"{summary['lag_max_frames']} frames.")
 
 
 class MOCAP_OT_find_loop(Operator):
@@ -261,6 +325,73 @@ class MOCAP_OT_remove_override(Operator):
         return {'FINISHED'}
 
 
+class MOCAP_OT_add_membership(Operator):
+    bl_idname = 'mocap_refine.add_membership'
+    bl_label = 'Add bone to group'
+
+    def execute(self, context):
+        item = context.scene.mocap_membership.add()
+        arm = _armature(context)
+        if arm is not None and arm.data.bones.active is not None:
+            item.bone = arm.data.bones.active.name
+        context.scene.mocap_membership_index = len(context.scene.mocap_membership) - 1
+        return {'FINISHED'}
+
+
+class MOCAP_OT_remove_membership(Operator):
+    bl_idname = 'mocap_refine.remove_membership'
+    bl_label = 'Remove group move'
+
+    def execute(self, context):
+        scene = context.scene
+        i = scene.mocap_membership_index
+        if 0 <= i < len(scene.mocap_membership):
+            scene.mocap_membership.remove(i)
+        return {'FINISHED'}
+
+
+class MOCAP_OT_add_segment(Operator):
+    bl_idname = 'mocap_refine.add_segment'
+    bl_label = 'Add frame segment'
+    bl_description = 'Add a frame range with its own settings, starting from the current frame'
+
+    def execute(self, context):
+        scene = context.scene
+        item = scene.mocap_segments.add()
+        item.target = 'all'
+        item.start = item.end = scene.frame_current
+        for k in P.DEFAULTS:
+            setattr(item, k, getattr(scene.mocap_defaults, k))
+        scene.mocap_segments_index = len(scene.mocap_segments) - 1
+        return {'FINISHED'}
+
+
+class MOCAP_OT_remove_segment(Operator):
+    bl_idname = 'mocap_refine.remove_segment'
+    bl_label = 'Remove frame segment'
+
+    def execute(self, context):
+        scene = context.scene
+        i = scene.mocap_segments_index
+        if 0 <= i < len(scene.mocap_segments):
+            scene.mocap_segments.remove(i)
+        return {'FINISHED'}
+
+
+class MOCAP_OT_segment_to_frame(Operator):
+    bl_idname = 'mocap_refine.segment_to_frame'
+    bl_label = 'Use current frame'
+    bl_description = 'Set this segment to start and end on the current frame'
+
+    def execute(self, context):
+        scene = context.scene
+        i = scene.mocap_segments_index
+        if 0 <= i < len(scene.mocap_segments):
+            scene.mocap_segments[i].start = scene.frame_current
+            scene.mocap_segments[i].end = scene.frame_current
+        return {'FINISHED'}
+
+
 class MOCAP_OT_ask_agent(Operator):
     bl_idname = 'mocap_refine.ask_agent'
     bl_label = 'Send to agent'
@@ -274,48 +405,88 @@ class MOCAP_OT_ask_agent(Operator):
             return {'CANCELLED'}
         scene = context.scene
         project = scene.mocap_refine_project or os.path.expanduser('~')
-        frames = None
-        try:
-            frames = _video_frames(context, project)
-        except (RuntimeError, OSError) as exc:
-            self.report({'WARNING'}, f'Video frames skipped: {exc}')
-        try:
-            proposal = agent.ask(project, summary['report_after'], table_from_ui(scene),
-                                 scene.mocap_refine_prompt, quality=scene.mocap_refine_quality,
-                                 frames=frames)
-        except Exception as exc:  # the agent is optional; report, never crash Blender
-            self.report({'ERROR'}, f'Agent unavailable: {exc}')
+        if _busy():
+            self.report({'WARNING'}, 'Still working on the last job.')
             return {'CANCELLED'}
-        _last['pending'] = proposal
-        scene.mocap_refine_pending = '\n'.join(describe_table(proposal))
-        self.report({'INFO'}, 'Proposal ready. Review it, then Apply.')
+        # Read everything from Blender on the main thread; only the CLI call runs in a thread.
+        table, video = table_from_ui(scene), _video_info(context)
+        prompt, quality = scene.mocap_refine_prompt, scene.mocap_refine_quality
+        report_after = summary['report_after']
+        _run_bg('Agent', lambda: agent.ask(project, report_after, table, prompt,
+                                           quality=quality, video=video), _agent_done)
+        scene.mocap_refine_status = 'Agent working... Blender stays responsive.'
+        self.report({'INFO'}, 'Sent to the agent. The proposal appears here when it is ready.')
         return {'FINISHED'}
 
 
-def _video_frames(context, project):
-    """Opt-in: sample still frames of the video for the agent. Empty unless enabled.
+# Slow work runs in a background thread so Blender keeps responding. Only the numeric or
+# network part runs there; anything touching bpy happens before or after, on the main thread.
+# A timer on the main thread picks up the result and calls the finish function.
+_bg = {'thread': None, 'result': None, 'error': None, 'done': None, 'label': ''}
 
-    Frames are evenly spaced across the clip, count set by quality. Sending a real
-    person's image to the model is a choice the user makes for each clip.
+
+def _busy():
+    return _bg['thread'] is not None and _bg['thread'].is_alive()
+
+
+def _run_bg(label, fn, on_done):
+    def work():
+        try:
+            _bg['result'] = fn()
+        except Exception as exc:  # report, never crash Blender
+            _bg['error'] = str(exc)
+
+    _bg.update(result=None, error=None, done=on_done, label=label)
+    _bg['thread'] = threading.Thread(target=work, daemon=True)
+    _bg['thread'].start()
+    bpy.app.timers.register(_poll_bg, first_interval=0.3)
+
+
+def _poll_bg():
+    thread = _bg['thread']
+    if thread is None:
+        return None
+    if thread.is_alive():
+        return 0.3
+    _bg['thread'] = None
+    scene = bpy.context.scene
+    if _bg['error']:
+        scene.mocap_refine_status = f"{_bg['label']} failed: {_bg['error'][:200]}"
+    else:
+        _bg['done'](_bg['result'], scene)
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
+    return None
+
+
+def _agent_done(proposal, scene):
+    _last['pending'] = proposal
+    scene.mocap_refine_pending = '\n'.join(describe_table(proposal))
+    scene.mocap_refine_status = 'Proposal ready. Review it, then Apply.'
+
+
+def _video_info(context):
+    """Opt-in: the full video's path and timing, passed to the agent. None unless enabled.
+
+    The agent samples the sections it needs from the file itself. Sending a real person's
+    footage to the model is a choice the user makes for each clip.
     """
     scene = context.scene
     if not scene.mocap_video_use:
         return None
-    count = agent.FRAMES_BY_QUALITY.get(scene.mocap_refine_quality, 0)
-    video = bpy.path.abspath(scene.mocap_video_path)
+    path = bpy.path.abspath(scene.mocap_video_path)
     arm = _armature(context)
-    if count <= 0 or not video or not os.path.isfile(video) or arm is None:
+    if not path or not os.path.isfile(path) or arm is None:
         return None
-    from ..core import goalpack
-    act = arm.animation_data.action
-    first, last = act.frame_range
-    picks = np.linspace(first, last, count).round().astype(int).tolist()
-    fps = pipeline.fps_of(scene)
-    samples = goalpack.sample_frames([[f, f] for f in picks], int(first), fps,
-                                     float(scene.mocap_video_start), per_segment=1)
-    out_dir = os.path.join(project, '.mocap_refine', 'frames')
-    paths = goalpack.extract(video, samples, out_dir, width=480)
-    return [p for _, p in paths]
+    first, last = arm.animation_data.action.frame_range
+    return {
+        'path': path,
+        'first_frame': int(first),
+        'frame_range': [int(first), int(round(last))],
+        'fps': pipeline.fps_of(scene),
+        'trim_start_seconds': float(scene.mocap_video_start),
+    }
 
 
 class MOCAP_OT_apply_pending(Operator):
@@ -353,6 +524,16 @@ class MOCAP_UL_overrides(UIList):
             row.prop_search(item, 'bone', arm.data, 'bones', text='', icon='BONE_DATA')
         else:
             row.prop(item, 'bone', text='', icon='BONE_DATA')
+
+
+class MOCAP_UL_membership(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        layout.prop(item, 'bone', text='', emboss=False, icon='BONE_DATA')
+
+
+class MOCAP_UL_segments(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        layout.label(text=f'{item.start}-{item.end}  {item.target}', icon='TIME')
 
 
 def _draw_params(layout, owner, enabled=True):
@@ -413,13 +594,49 @@ class MOCAP_PT_panel(Panel):
         if scene.mocap_video_use:
             box.prop(scene, 'mocap_video_path', text='Video')
             box.prop(scene, 'mocap_video_start', text='Trim start (seconds)')
-            box.label(text='Sends still frames of a real person to the agent.')
+            box.label(text='The agent gets the full file and samples what it needs.')
+
+        box = layout.box()
+        box.label(text='Group membership', icon='GROUP_BONE')
+        row = box.row()
+        row.template_list('MOCAP_UL_membership', '', scene, 'mocap_membership',
+                          scene, 'mocap_membership_index', rows=3)
+        col = row.column(align=True)
+        col.operator(MOCAP_OT_add_membership.bl_idname, icon='ADD', text='')
+        col.operator(MOCAP_OT_remove_membership.bl_idname, icon='REMOVE', text='')
+        idx = scene.mocap_membership_index
+        if 0 <= idx < len(scene.mocap_membership):
+            box.prop(scene.mocap_membership[idx], 'group', text='Group')
+
+        box = layout.box()
+        box.label(text='Frame segments (per-frame settings)', icon='TIME')
+        row = box.row()
+        row.template_list('MOCAP_UL_segments', '', scene, 'mocap_segments',
+                          scene, 'mocap_segments_index', rows=3)
+        col = row.column(align=True)
+        col.operator(MOCAP_OT_add_segment.bl_idname, icon='ADD', text='')
+        col.operator(MOCAP_OT_remove_segment.bl_idname, icon='REMOVE', text='')
+        idx = scene.mocap_segments_index
+        if 0 <= idx < len(scene.mocap_segments):
+            seg = scene.mocap_segments[idx]
+            box.prop(seg, 'target', text='Target')
+            row = box.row(align=True)
+            row.prop(seg, 'start')
+            row.prop(seg, 'end')
+            box.operator(MOCAP_OT_segment_to_frame.bl_idname, icon='TIME')
+            _draw_params(box, seg)
+        else:
+            box.label(text='Add a segment, e.g. one frame range with more damping.')
 
         box = layout.box()
         box.label(text='Agent', icon='QUESTION')
         box.prop(scene, 'mocap_refine_quality', text='Quality')
         box.prop(scene, 'mocap_refine_prompt', text='')
-        box.operator(MOCAP_OT_ask_agent.bl_idname, icon='OUTLINER_OB_LIGHT')
+        row = box.row()
+        row.enabled = not _busy()
+        row.operator(MOCAP_OT_ask_agent.bl_idname, icon='OUTLINER_OB_LIGHT')
+        if scene.mocap_refine_status:
+            box.label(text=scene.mocap_refine_status)
         if scene.mocap_refine_pending:
             box.label(text='Proposed changes:')
             for line in scene.mocap_refine_pending.split('\n'):
@@ -431,17 +648,22 @@ class MOCAP_PT_panel(Panel):
 
 CLASSES = (
     MOCAP_PG_params, MOCAP_PG_group, MOCAP_PG_groups, MOCAP_PG_override,
-    MOCAP_UL_overrides,
+    MOCAP_PG_membership, MOCAP_PG_segment,
+    MOCAP_UL_overrides, MOCAP_UL_membership, MOCAP_UL_segments,
+    MOCAP_OT_add_membership, MOCAP_OT_remove_membership,
+    MOCAP_OT_add_segment, MOCAP_OT_remove_segment, MOCAP_OT_segment_to_frame,
     MOCAP_OT_clean, MOCAP_OT_find_loop, MOCAP_OT_export_fbx,
     MOCAP_OT_add_override, MOCAP_OT_remove_override,
     MOCAP_OT_ask_agent, MOCAP_OT_apply_pending, MOCAP_OT_discard_pending,
     MOCAP_PT_panel,
 )
 
-SCENE_PROPS = ('mocap_refine_project', 'mocap_refine_prompt', 'mocap_refine_quality',
+SCENE_PROPS = ('mocap_refine_status', 'mocap_refine_project', 'mocap_refine_prompt', 'mocap_refine_quality',
                'mocap_refine_pending', 'mocap_refine_mix', 'mocap_defaults', 'mocap_groups',
                'mocap_overrides', 'mocap_overrides_index',
-               'mocap_video_use', 'mocap_video_path', 'mocap_video_start')
+               'mocap_video_use', 'mocap_video_path', 'mocap_video_start',
+               'mocap_membership', 'mocap_membership_index',
+               'mocap_segments', 'mocap_segments_index')
 
 
 def register_props():
@@ -456,6 +678,7 @@ def register_props():
                ('best', 'Best quality', 'Full detail (default)')],
         default=agent.DEFAULT_QUALITY)
     S.mocap_refine_pending = StringProperty(default='')
+    S.mocap_refine_status = StringProperty(default='')
     S.mocap_refine_mix = FloatProperty(
         name='Original / corrected', min=0.0, max=1.0, default=1.0,
         description='0 = original capture, 1 = fully corrected. Blends live.',
@@ -464,6 +687,10 @@ def register_props():
     S.mocap_groups = PointerProperty(type=MOCAP_PG_groups)
     S.mocap_overrides = CollectionProperty(type=MOCAP_PG_override)
     S.mocap_overrides_index = IntProperty(default=0)
+    S.mocap_membership = CollectionProperty(type=MOCAP_PG_membership)
+    S.mocap_membership_index = IntProperty(default=0)
+    S.mocap_segments = CollectionProperty(type=MOCAP_PG_segment)
+    S.mocap_segments_index = IntProperty(default=0)
     S.mocap_video_use = BoolProperty(
         name='Send video frames to the agent',
         description='Off by default. When on, still frames of the video are sent to Claude.',
