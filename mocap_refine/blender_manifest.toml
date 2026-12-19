@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "mocap_refine"
+version = "0.1.0"
+name = "MoCap Refine"
+tagline = "Per-bone cleanup and agent-assisted tuning for RGB MoCap animation"
+maintainer = "Local project"
+type = "add-on"
+blender_version_min = "5.3.0"
+license = ["SPDX:MIT"]
+
+tags = ["Animation", "Rigging"]
+
+wheels = []
+
+[permissions]
+files = "Read and write the clip files you choose to export"
